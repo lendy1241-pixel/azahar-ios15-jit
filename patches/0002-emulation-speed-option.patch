@@ -1,0 +1,79 @@
+diff --git a/src/citra_libretro/core_settings.cpp b/src/citra_libretro/core_settings.cpp
+index 17d6448..9929102 100644
+--- a/src/citra_libretro/core_settings.cpp
++++ b/src/citra_libretro/core_settings.cpp
+@@ -49,6 +49,7 @@ namespace cpu {
+ static constexpr const char* use_cpu_jit = citra_setting(BaseKeys::use_cpu_jit);
+ static constexpr const char* use_fastinterp = citra_setting(BaseKeys::use_fastinterp);
+ static constexpr const char* cpu_clock_percentage = citra_setting(BaseKeys::cpu_clock_percentage);
++static constexpr const char* emulation_speed = "citra_emulation_speed";
+ } // namespace cpu
+ 
+ namespace system {
+@@ -201,6 +202,21 @@ static constexpr retro_core_option_v2_definition option_definitions[] = {
+         },
+         "100"
+     },
++    {
++        config::cpu::emulation_speed,
++        "模拟速度",
++        "模拟速度",
++        "游戏整体运行速度（相当于持续快进，不显示快进提示）。"
++        "屏幕上的快进键可在该速度与 100% 之间切换。",
++        nullptr,
++        config::category::cpu,
++        {
++            { "100", "100%（默认）" }, { "125", "125%" }, { "150", "150%" }, { "175", "175%" },
++            { "200", "200%" }, { "250", "250%" }, { "300", "300%" }, { "400", "400%" },
++            { nullptr, nullptr }
++        },
++        "100"
++    },
+ 
+     // System Category
+     {
+@@ -895,6 +911,15 @@ static void ParseCpuOptions(void) {
+ 
+     auto cpu_clock = LibRetro::FetchVariable(config::cpu::cpu_clock_percentage, "100");
+     Settings::values.cpu_clock_percentage = std::stoi(cpu_clock);
++
++    const int emulation_speed =
++        std::stoi(LibRetro::FetchVariable(config::cpu::emulation_speed, "100"));
++    retro_fastforwarding_override ffo{};
++    ffo.ratio = static_cast<float>(emulation_speed) / 100.0f;
++    ffo.fastforward = emulation_speed > 100;
++    ffo.notification = false;
++    ffo.inhibit_toggle = false;
++    LibRetro::SetFastForwardingOverride(&ffo);
+ }
+ 
+ static int GetRegionValue(const std::string& name) {
+diff --git a/src/citra_libretro/environment.cpp b/src/citra_libretro/environment.cpp
+index 72aa8d4..f88defc 100644
+--- a/src/citra_libretro/environment.cpp
++++ b/src/citra_libretro/environment.cpp
+@@ -103,6 +103,10 @@ bool SetVariables(const retro_variable vars[]) {
+     return environ_cb(RETRO_ENVIRONMENT_SET_VARIABLES, (void*)vars);
+ }
+ 
++bool SetFastForwardingOverride(retro_fastforwarding_override* ffo) {
++    return environ_cb(RETRO_ENVIRONMENT_SET_FASTFORWARDING_OVERRIDE, (void*)ffo);
++}
++
+ bool SetCoreOptionsV2(const retro_core_options_v2* options) {
+     return environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2, (void*)options);
+ }
+diff --git a/src/citra_libretro/environment.h b/src/citra_libretro/environment.h
+index a6a29c4..3b8e7ab 100644
+--- a/src/citra_libretro/environment.h
++++ b/src/citra_libretro/environment.h
+@@ -37,6 +37,9 @@ bool GetMicrophoneInterface(struct retro_microphone_interface* mic_interface);
+ /// Sets the environmental variables used for settings.
+ bool SetVariables(const retro_variable vars[]);
+ 
++/// Asks the frontend to run fast-forward with the given parameters.
++bool SetFastForwardingOverride(retro_fastforwarding_override* ffo);
++
+ /// Sets the core options using the v2 interface with categories.
+ bool SetCoreOptionsV2(const retro_core_options_v2* options);
+ 
