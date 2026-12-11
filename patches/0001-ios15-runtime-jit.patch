@@ -1,0 +1,98 @@
+diff --git a/src/citra_libretro/citra_libretro.cpp b/src/citra_libretro/citra_libretro.cpp
+index 54df4dc..fa2f293 100644
+--- a/src/citra_libretro/citra_libretro.cpp
++++ b/src/citra_libretro/citra_libretro.cpp
+@@ -414,6 +414,12 @@ static bool do_load_game() {
+         return false;
+     }
+ 
++#ifdef IOS
++    LibRetro::DisplayMessage(Settings::values.use_cpu_jit.GetValue()
++                                 ? "Azahar CPU: JIT (dynarmic)"
++                                 : "Azahar CPU: interpreter (no JIT)");
++#endif
++
+     u64 program_id{};
+     Core::System::GetInstance().GetAppLoader().ReadProgramId(program_id);
+     Core::System::GetInstance().GPU().ApplyPerProgramSettings(program_id);
+diff --git a/src/citra_libretro/core_settings.cpp b/src/citra_libretro/core_settings.cpp
+index c9c9464..17d6448 100644
+--- a/src/citra_libretro/core_settings.cpp
++++ b/src/citra_libretro/core_settings.cpp
+@@ -10,6 +10,14 @@
+ #include "common/file_util.h"
+ #include "common/settings.h"
+ #include "core/hle/service/cfg/cfg.h"
++#ifdef IOS
++#include <cstdint>
++#include <mach/mach.h>
++#include <sys/mman.h>
++#include <sys/types.h>
++#include <unistd.h>
++extern "C" int csops(pid_t pid, unsigned int ops, void* useraddr, size_t usersize);
++#endif
+ 
+ namespace BaseKeys = Settings::HKeys;
+ 
+@@ -144,7 +152,6 @@ static constexpr retro_core_option_v2_category option_categories[] = {
+ 
+ static constexpr retro_core_option_v2_definition option_definitions[] = {
+     // CPU Category
+-#ifndef IOS
+     {
+         config::cpu::use_cpu_jit,
+         "Enable CPU JIT",
+@@ -161,7 +168,6 @@ static constexpr retro_core_option_v2_definition option_definitions[] = {
+         },
+         config::enabled
+     },
+-#endif
+     {
+         config::cpu::use_fastinterp,
+         "Use Fast Interpreter",
+@@ -842,10 +848,44 @@ void RegisterCoreOptions(void) {
+     }
+ }
+ 
++#ifdef IOS
++// JIT is usable only when the process was launched with a debugger attach (TrollStore
++// "Open with JIT" sets CS_DEBUGGED) and anonymous pages can really become executable.
++static bool IosJitUsable() {
++    constexpr unsigned int CS_OPS_STATUS = 0;
++    constexpr uint32_t CS_DEBUGGED = 0x10000000;
++    uint32_t flags = 0;
++    if (csops(getpid(), CS_OPS_STATUS, &flags, sizeof(flags)) != 0 || !(flags & CS_DEBUGGED)) {
++        return false;
++    }
++    const size_t size = 16 * 1024;
++    void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
++    if (p == MAP_FAILED) {
++        return false;
++    }
++    *static_cast<uint32_t*>(p) = 0xD65F03C0; // ret
++    bool ok = mprotect(p, size, PROT_READ | PROT_EXEC) == 0;
++    if (ok) {
++        vm_address_t address = reinterpret_cast<vm_address_t>(p);
++        vm_size_t region_size = 0;
++        vm_region_basic_info_data_64_t info;
++        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
++        mach_port_t object = MACH_PORT_NULL;
++        ok = vm_region_64(mach_task_self(), &address, &region_size, VM_REGION_BASIC_INFO_64,
++                          reinterpret_cast<vm_region_info_t>(&info), &count,
++                          &object) == KERN_SUCCESS &&
++             (info.protection & VM_PROT_EXECUTE) != 0;
++    }
++    munmap(p, size);
++    return ok;
++}
++#endif
++
+ static void ParseCpuOptions(void) {
+     Settings::values.use_cpu_jit =
+ #ifdef IOS
+-        false;
++        LibRetro::FetchVariable(config::cpu::use_cpu_jit, config::enabled) == config::enabled &&
++        IosJitUsable();
+ #else
+         LibRetro::FetchVariable(config::cpu::use_cpu_jit, config::enabled) == config::enabled;
+ #endif
