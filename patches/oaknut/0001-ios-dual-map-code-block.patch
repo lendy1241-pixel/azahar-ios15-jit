@@ -1,0 +1,152 @@
+diff --git a/include/oaknut/code_block.hpp b/include/oaknut/code_block.hpp
+index bfa87d9..c4f5ad0 100644
+--- a/include/oaknut/code_block.hpp
++++ b/include/oaknut/code_block.hpp
+@@ -17,6 +17,10 @@
+ #    include <pthread.h>
+ #    include <sys/mman.h>
+ #    include <unistd.h>
++#    if TARGET_OS_IPHONE
++#        include <mach/mach.h>
++#        include <mach/vm_map.h>
++#    endif
+ #else
+ #    include <sys/mman.h>
+ #endif
+@@ -30,12 +34,51 @@ public:
+     {
+ #if defined(_WIN32)
+         m_memory = (std::uint32_t*)VirtualAlloc(nullptr, size, MEM_COMMIT, PAGE_EXECUTE_READWRITE);
++#elif defined(__APPLE__) && TARGET_OS_IPHONE
++        // Keep two virtual mappings of the same physical pages: one RW for emitting code,
++        // one RX for executing it. This removes the per-block mprotect calls that stall
++        // emulation on iOS.
++        m_wmem = (std::uint32_t*)mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
++        if (m_wmem == MAP_FAILED)
++            throw std::bad_alloc{};
++
++        vm_address_t xaddr = 0;
++        vm_prot_t cur_prot = VM_PROT_NONE;
++        vm_prot_t max_prot = VM_PROT_NONE;
++        kern_return_t ret = vm_remap(mach_task_self(), &xaddr, size, 0,
++                                     VM_FLAGS_ANYWHERE | VM_FLAGS_RANDOM_ADDR,
++                                     mach_task_self(), reinterpret_cast<vm_address_t>(m_wmem),
++                                     FALSE, &cur_prot, &max_prot, VM_INHERIT_NONE);
++        if (ret == KERN_SUCCESS &&
++            mprotect(reinterpret_cast<void*>(xaddr), size, PROT_READ | PROT_EXEC) == 0) {
++            vm_address_t region_addr = xaddr;
++            vm_size_t region_size = 0;
++            vm_region_basic_info_data_64_t info{};
++            mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
++            mach_port_t object = MACH_PORT_NULL;
++            if (vm_region_64(mach_task_self(), &region_addr, &region_size, VM_REGION_BASIC_INFO_64,
++                             reinterpret_cast<vm_region_info_t>(&info), &count,
++                             &object) == KERN_SUCCESS &&
++                (info.protection & VM_PROT_EXECUTE) != 0) {
++                m_wmem[0] = 0xD65F03C0; // ret
++                if (reinterpret_cast<volatile std::uint32_t*>(xaddr)[0] == 0xD65F03C0) {
++                    m_wmem[0] = 0;
++                    m_xmem = reinterpret_cast<std::uint32_t*>(xaddr);
++                    m_memory = m_xmem;
++                    m_dual_mapped = true;
++                }
++            }
++        }
++
++        if (!m_dual_mapped) {
++            if (xaddr != 0)
++                munmap(reinterpret_cast<void*>(xaddr), size);
++            m_xmem = m_wmem;
++            m_memory = m_wmem;
++            mprotect(m_memory, m_size, PROT_READ | PROT_EXEC);
++        }
+ #elif defined(__APPLE__)
+-#    if TARGET_OS_IPHONE
+-        m_memory = (std::uint32_t*)mmap(nullptr, size, PROT_READ | PROT_EXEC, MAP_ANON | MAP_PRIVATE, -1, 0);
+-#    else
+         m_memory = (std::uint32_t*)mmap(nullptr, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANON | MAP_PRIVATE | MAP_JIT, -1, 0);
+-#    endif
+ #elif defined(__NetBSD__)
+         m_memory = (std::uint32_t*)mmap(nullptr, size, PROT_MPROTECT(PROT_READ | PROT_WRITE | PROT_EXEC), MAP_ANON | MAP_PRIVATE, -1, 0);
+ #elif defined(__OpenBSD__)
+@@ -55,6 +98,13 @@ public:
+ 
+ #if defined(_WIN32)
+         VirtualFree((void*)m_memory, 0, MEM_RELEASE);
++#elif defined(__APPLE__) && TARGET_OS_IPHONE
++        if (m_dual_mapped) {
++            munmap(m_xmem, m_size);
++            munmap(m_wmem, m_size);
++        } else {
++            munmap(m_memory, m_size);
++        }
+ #else
+         munmap(m_memory, m_size);
+ #endif
+@@ -70,8 +120,41 @@ public:
+         return m_memory;
+     }
+ 
++    /// Pointer to the writable mirror of the code memory.
++    std::uint32_t* wptr() const
++    {
++#if defined(__APPLE__) && TARGET_OS_IPHONE
++        return m_wmem;
++#else
++        return m_memory;
++#endif
++    }
++
++    /// Pointer to the executable mirror of the code memory.
++    std::uint32_t* xptr() const
++    {
++#if defined(__APPLE__) && TARGET_OS_IPHONE
++        return m_xmem;
++#else
++        return m_memory;
++#endif
++    }
++
++    bool is_dual_mapped() const
++    {
++#if defined(__APPLE__) && TARGET_OS_IPHONE
++        return m_dual_mapped;
++#else
++        return false;
++#endif
++    }
++
+     void protect()
+     {
++#if defined(__APPLE__) && TARGET_OS_IPHONE
++        if (m_dual_mapped)
++            return;
++#endif
+ #if defined(__APPLE__) && !TARGET_OS_IPHONE
+         pthread_jit_write_protect_np(1);
+ #elif defined(__APPLE__) || defined(__NetBSD__) || defined(__OpenBSD__)
+@@ -81,6 +164,10 @@ public:
+ 
+     void unprotect()
+     {
++#if defined(__APPLE__) && TARGET_OS_IPHONE
++        if (m_dual_mapped)
++            return;
++#endif
+ #if defined(__APPLE__) && !TARGET_OS_IPHONE
+         pthread_jit_write_protect_np(0);
+ #elif defined(__APPLE__) || defined(__NetBSD__) || defined(__OpenBSD__)
+@@ -136,7 +223,12 @@ public:
+     }
+ 
+ protected:
+-    std::uint32_t* m_memory;
++    std::uint32_t* m_memory = nullptr;
++#if defined(__APPLE__) && TARGET_OS_IPHONE
++    std::uint32_t* m_wmem = nullptr;
++    std::uint32_t* m_xmem = nullptr;
++    bool m_dual_mapped = false;
++#endif
+     std::size_t m_size = 0;
+ };
+ 
