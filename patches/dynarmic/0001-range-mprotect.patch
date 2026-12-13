@@ -1,0 +1,170 @@
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index bbdf925..dc271dd 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -3,6 +3,8 @@
+  * SPDX-License-Identifier: 0BSD
+  */
+ 
++#include <algorithm>
++
+ #include "dynarmic/backend/arm64/a32_address_space.h"
+ 
+ #include "dynarmic/backend/arm64/a32_jitstate.h"
+@@ -188,7 +190,8 @@ void A32AddressSpace::InvalidateCacheRanges(const boost::icl::interval_set<u32>&
+ void A32AddressSpace::EmitPrelude() {
+     using namespace oaknut::util;
+ 
+-    UnprotectCodeMemory();
++    const size_t prelude_window = std::min<size_t>(code_cache_size, 1024 * 1024);
++    UnprotectCodeMemoryRange(mem.ptr(), prelude_window);
+ 
+     prelude_info.read_memory_8 = EmitCallTrampoline<&A32::UserCallbacks::MemoryRead8>(code, conf.callbacks);
+     prelude_info.read_memory_16 = EmitCallTrampoline<&A32::UserCallbacks::MemoryRead16>(code, conf.callbacks);
+@@ -362,8 +365,8 @@ void A32AddressSpace::EmitPrelude() {
+ 
+     prelude_info.end_of_prelude = code.offset();
+ 
+-    mem.invalidate_all();
+-    ProtectCodeMemory();
++    mem.invalidate(mem.ptr(), static_cast<size_t>(prelude_info.end_of_prelude));
++    ProtectCodeMemoryRange(mem.ptr(), prelude_window);
+ }
+ 
+ EmitConfig A32AddressSpace::GetEmitConfig() {
+diff --git a/src/dynarmic/backend/arm64/a64_address_space.cpp b/src/dynarmic/backend/arm64/a64_address_space.cpp
+index d4fe9a9..a7d73e7 100644
+--- a/src/dynarmic/backend/arm64/a64_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a64_address_space.cpp
+@@ -3,6 +3,8 @@
+  * SPDX-License-Identifier: 0BSD
+  */
+ 
++#include <algorithm>
++
+ #include "dynarmic/backend/arm64/a64_address_space.h"
+ 
+ #include "dynarmic/backend/arm64/a64_jitstate.h"
+@@ -357,7 +359,8 @@ void A64AddressSpace::InvalidateCacheRanges(const boost::icl::interval_set<u64>&
+ void A64AddressSpace::EmitPrelude() {
+     using namespace oaknut::util;
+ 
+-    UnprotectCodeMemory();
++    const size_t prelude_window = std::min<size_t>(code_cache_size, 1024 * 1024);
++    UnprotectCodeMemoryRange(mem.ptr(), prelude_window);
+ 
+     prelude_info.read_memory_8 = EmitCallTrampoline<&A64::UserCallbacks::MemoryRead8>(code, conf.callbacks);
+     prelude_info.read_memory_16 = EmitCallTrampoline<&A64::UserCallbacks::MemoryRead16>(code, conf.callbacks);
+@@ -538,8 +541,8 @@ void A64AddressSpace::EmitPrelude() {
+ 
+     prelude_info.end_of_prelude = code.offset();
+ 
+-    mem.invalidate_all();
+-    ProtectCodeMemory();
++    mem.invalidate(mem.ptr(), static_cast<size_t>(prelude_info.end_of_prelude));
++    ProtectCodeMemoryRange(mem.ptr(), prelude_window);
+ }
+ 
+ EmitConfig A64AddressSpace::GetEmitConfig() {
+diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
+index 2c7ae77..57953a7 100644
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: 0BSD
+  */
+ 
++#include <algorithm>
+ #include <cstdio>
+ 
+ #include <mcl/bit_cast.hpp>
+@@ -71,8 +72,6 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
+ }
+ 
+ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& descriptors) {
+-    UnprotectCodeMemory();
+-
+     for (const auto& descriptor : descriptors) {
+         const auto iter = block_entries.find(descriptor);
+         if (iter == block_entries.end()) {
+@@ -85,8 +84,6 @@ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescri
+ 
+         block_entries.erase(iter);
+     }
+-
+-    ProtectCodeMemory();
+ }
+ 
+ void AddressSpace::ClearCache() {
+@@ -112,7 +109,11 @@ EmittedBlockInfo AddressSpace::Emit(IR::Block block) {
+         ClearCache();
+     }
+ 
+-    UnprotectCodeMemory();
++    // Only flip the pages that will be written for this block, instead of the
++    // whole code cache. This keeps mprotect off the hot path on iOS.
++    void* const emit_start = code.xptr<void*>();
++    const size_t emit_window = std::min<size_t>(GetRemainingSize(), 1024 * 1024);
++    UnprotectCodeMemoryRange(emit_start, emit_window);
+ 
+     EmittedBlockInfo block_info = EmitArm64(code, std::move(block), GetEmitConfig(), fastmem_manager);
+ 
+@@ -121,10 +122,13 @@ EmittedBlockInfo AddressSpace::Emit(IR::Block block) {
+     ASSERT(block_infos.insert({block_info.entry_point, block_info}).second);
+ 
+     Link(block_info);
+-    RelinkForDescriptor(block.Location(), block_info.entry_point);
+ 
+     mem.invalidate(reinterpret_cast<u32*>(block_info.entry_point), block_info.size);
+-    ProtectCodeMemory();
++    ProtectCodeMemoryRange(emit_start, emit_window);
++
++    // Relink after re-protecting the emit window so the per-range mprotect
++    // calls never nest, even when a block links to itself.
++    RelinkForDescriptor(block.Location(), block_info.entry_point);
+ 
+     RegisterNewBasicBlock(block, block_info);
+ 
+@@ -306,10 +310,11 @@ void AddressSpace::RelinkForDescriptor(IR::LocationDescriptor target_descriptor,
+             const EmittedBlockInfo& block_info = block_iter->second;
+ 
+             if (auto relocation_iter = block_info.block_relocations.find(target_descriptor); relocation_iter != block_info.block_relocations.end()) {
++                UnprotectCodeMemoryRange(reinterpret_cast<void*>(block_info.entry_point), block_info.size);
+                 LinkBlockLinks(block_info.entry_point, target_ptr, relocation_iter->second);
++                mem.invalidate(reinterpret_cast<u32*>(block_info.entry_point), block_info.size);
++                ProtectCodeMemoryRange(reinterpret_cast<void*>(block_info.entry_point), block_info.size);
+             }
+-
+-            mem.invalidate(reinterpret_cast<u32*>(block_info.entry_point), block_info.size);
+         }
+     }
+ }
+diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
+index 835566b..b93e693 100644
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -61,6 +61,24 @@ protected:
+ #endif
+     }
+ 
++    void ProtectCodeMemoryRange(void* addr, size_t len) {
++#if defined(DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT) || defined(__APPLE__) || defined(__OpenBSD__)
++        mem.protect_range(addr, len);
++#else
++        (void)addr;
++        (void)len;
++#endif
++    }
++
++    void UnprotectCodeMemoryRange(void* addr, size_t len) {
++#if defined(DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT) || defined(__APPLE__) || defined(__OpenBSD__)
++        mem.unprotect_range(addr, len);
++#else
++        (void)addr;
++        (void)len;
++#endif
++    }
++
+     size_t GetRemainingSize();
+     EmittedBlockInfo Emit(IR::Block ir_block);
+     void Link(EmittedBlockInfo& block);

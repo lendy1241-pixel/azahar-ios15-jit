@@ -1,0 +1,61 @@
+diff --git a/include/oaknut/code_block.hpp b/include/oaknut/code_block.hpp
+index bfa87d9..bdb0c7a 100644
+--- a/include/oaknut/code_block.hpp
++++ b/include/oaknut/code_block.hpp
+@@ -88,6 +88,56 @@ public:
+ #endif
+     }
+ 
++    /// Protect only the page-aligned subrange of the code memory.
++    /// On Apple Silicon with a debugger attached this flips a handful of pages
++    /// instead of the whole code cache, avoiding stalls and audio dropouts.
++    void protect_range(void* addr, std::size_t len)
++    {
++        if (len == 0)
++            return;
++#if defined(__APPLE__) && !TARGET_OS_IPHONE
++        pthread_jit_write_protect_np(1);
++#elif defined(__APPLE__) || defined(__NetBSD__) || defined(__OpenBSD__)
++        static const std::uintptr_t page_size = std::max<std::uintptr_t>(
++            static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE)), 4096);
++        const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(m_memory);
++        const std::uintptr_t limit = base + m_size;
++        const std::uintptr_t raw_start = reinterpret_cast<std::uintptr_t>(addr);
++        std::uintptr_t start = std::max(raw_start, base);
++        std::uintptr_t end = std::min(raw_start + len, limit);
++        start &= ~(page_size - 1);
++        end = std::min((end + page_size - 1) & ~(page_size - 1), limit);
++        if (end > start)
++            mprotect(reinterpret_cast<void*>(start), end - start, PROT_READ | PROT_EXEC);
++#else
++        (void)addr;
++#endif
++    }
++
++    /// Remove execute protection from only the page-aligned subrange of the code memory.
++    void unprotect_range(void* addr, std::size_t len)
++    {
++        if (len == 0)
++            return;
++#if defined(__APPLE__) && !TARGET_OS_IPHONE
++        pthread_jit_write_protect_np(0);
++#elif defined(__APPLE__) || defined(__NetBSD__) || defined(__OpenBSD__)
++        static const std::uintptr_t page_size = std::max<std::uintptr_t>(
++            static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE)), 4096);
++        const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(m_memory);
++        const std::uintptr_t limit = base + m_size;
++        const std::uintptr_t raw_start = reinterpret_cast<std::uintptr_t>(addr);
++        std::uintptr_t start = std::max(raw_start, base);
++        std::uintptr_t end = std::min(raw_start + len, limit);
++        start &= ~(page_size - 1);
++        end = std::min((end + page_size - 1) & ~(page_size - 1), limit);
++        if (end > start)
++            mprotect(reinterpret_cast<void*>(start), end - start, PROT_READ | PROT_WRITE);
++#else
++        (void)addr;
++#endif
++    }
++
+     void invalidate(std::uint32_t* mem, std::size_t size)
+     {
+ #if defined(__APPLE__)

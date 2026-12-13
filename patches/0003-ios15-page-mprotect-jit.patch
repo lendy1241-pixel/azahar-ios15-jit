@@ -1,0 +1,28 @@
+diff --git a/src/citra_libretro/citra_libretro.cpp b/src/citra_libretro/citra_libretro.cpp
+index fa2f293..5e7fe97 100644
+--- a/src/citra_libretro/citra_libretro.cpp
++++ b/src/citra_libretro/citra_libretro.cpp
+@@ -416,7 +416,7 @@ static bool do_load_game() {
+ 
+ #ifdef IOS
+     LibRetro::DisplayMessage(Settings::values.use_cpu_jit.GetValue()
+-                                 ? "Azahar CPU: JIT (dynarmic)"
++                                 ? "Azahar CPU: JIT (dynarmic, page-mprotect)"
+                                  : "Azahar CPU: interpreter (no JIT)");
+ #endif
+ 
+diff --git a/src/core/arm/dynarmic/arm_dynarmic.cpp b/src/core/arm/dynarmic/arm_dynarmic.cpp
+index 216b409..4a265ae 100644
+--- a/src/core/arm/dynarmic/arm_dynarmic.cpp
++++ b/src/core/arm/dynarmic/arm_dynarmic.cpp
+@@ -365,6 +365,10 @@ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
+     }
+     config.coprocessors[15] = std::make_shared<DynarmicCP15>(cp15_state);
+     config.define_unpredictable_behaviour = true;
++#ifdef IOS
++    // Give the code cache enough room so games rarely trigger a cache clear.
++    config.code_cache_size = 64 * 1024 * 1024;
++#endif
+ 
+     // Multi-process state
+     config.processor_id = GetID();
